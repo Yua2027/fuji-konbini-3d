@@ -320,9 +320,9 @@ export function createBodycamController(camera, domElement, onPresetChange) {
         const dy = touch.clientY - state.lookLastY;
         state.lookLastX = touch.clientX;
         state.lookLastY = touch.clientY;
-        state.targetYaw -= dx * lookSensitivity;
+        state.targetYaw += dx * lookSensitivity;
         state.targetPitch = THREE.MathUtils.clamp(
-          state.targetPitch - dy * lookSensitivity,
+          state.targetPitch + dy * lookSensitivity,
           -1.25,
           1.25
         );

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Mt. Fuji &amp; Konbini — Dusk After Rain (Three.js HDR GI)</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230058c4'/><polygon points='4,26 16,8 28,26' fill='%23e8f0ff'/></svg>" />
+    <link rel="stylesheet" href="./src/style.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "./vendor/three/three.module.js",
+          "three/examples/jsm/": "./vendor/three/jsm/",
+          "three/addons/": "./vendor/three/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <canvas id="scene-canvas"></canvas>
+
+    <!-- Subtle Bodycam HUD (toggleable with H) -->
+    <div id="hud" class="hud">
+      <div class="hud-top">
+        <div class="hud-rec">
+          <span class="rec-dot"></span>
+          <span id="hud-clock">2026-10-18 17:42:09</span>
+          <span class="hud-sep hud-hide-mobile">//</span>
+          <span class="hud-hide-mobile">AXON-BODY 04</span>
+          <span class="hud-sep hud-hide-mobile">//</span>
+          <span class="hud-hide-mobile">26mm F/2.0</span>
+        </div>
+        <div class="hud-telemetry">
+          <span id="hud-ev">EV 0.00</span>
+          <span class="hud-sep">|</span>
+          <span id="hud-fps">-- FPS</span>
+        </div>
+      </div>
+
+      <div class="hud-crosshair" id="hud-crosshair"></div>
+
+      <!-- Touch Virtual Joystick (visible on touch / iPhone devices) -->
+      <div id="touch-joystick" class="touch-joystick" aria-label="歩行ジョイスティック">
+        <div class="touch-joystick-ring">
+          <span class="joy-dir joy-up">▲</span>
+          <span class="joy-dir joy-down">▼</span>
+          <span class="joy-dir joy-left">◀</span>
+          <span class="joy-dir joy-right">▶</span>
+          <div id="touch-joystick-knob" class="touch-joystick-knob"></div>
+        </div>
+      </div>
+
+      <div class="hud-bottom">
+        <div class="hud-presets" id="hud-presets">
+          <button data-preset="0" class="active">1: 道路対岸 (富士山全景)</button>
+          <button data-preset="1">2: 横断歩道</button>
+          <button data-preset="2">3: 駐車場・水たまり</button>
+          <button data-preset="3">4: 店頭ガラス・店内</button>
+          <button data-preset="4">5: 自販機・ポールサイン</button>
+        </div>
+        <div class="hud-controls hud-controls-desktop">
+          <span>WASD / 矢印: 歩行</span>
+          <span>Shift: 早歩き</span>
+          <span>クリック / ドラッグ: 視点操作</span>
+          <span>1-5: 視点切替</span>
+          <span>H: HUD切替</span>
+        </div>
+        <div class="hud-controls hud-controls-touch">
+          <span>左スティック: 歩行 (外周で早歩き)</span>
+          <span>画面ドラッグ: 視点操作</span>
+          <span>ピンチ: 画角</span>
+        </div>
+      </div>
+    </div>
+
+    <div id="loading-overlay" class="loading-overlay">
+      <div class="loading-box">
+        <div class="loading-title">FUJI KONBINI // MAGIC HOUR</div>
+        <div class="loading-bar-track">
+          <div class="loading-bar-fill" id="loading-bar"></div>
+        </div>
+        <div class="loading-status" id="loading-status">Initializing HDR Global Illumination...</div>
+      </div>
+    </div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

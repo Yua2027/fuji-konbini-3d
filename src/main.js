@@ -8,7 +8,9 @@ import { createPostProcessor } from './rendering/postProcess.js';
 import { createKonbini } from './world/konbini.js';
 import { createVehicles } from './world/vehicles.js';
 import { createStreetAndProps } from './world/streetAndProps.js';
+import { createTrafficSystem } from './world/traffic.js';
 import { createBodycamController } from './camera/bodycamController.js';
+import { createSoundFx } from './utils/soundFx.js';
 
 const canvas = document.getElementById('scene-canvas');
 const loadingOverlay = document.getElementById('loading-overlay');
@@ -18,6 +20,8 @@ const hudEl = document.getElementById('hud');
 const hudClock = document.getElementById('hud-clock');
 const hudEv = document.getElementById('hud-ev');
 const hudFps = document.getElementById('hud-fps');
+const impactAlertEl = document.getElementById('impact-alert');
+const impactAlertTextEl = document.getElementById('impact-alert-text');
 const presetButtons = Array.from(document.querySelectorAll('#hud-presets button'));
 
 function setProgress(pct, msg) {
@@ -25,16 +29,29 @@ function setProgress(pct, msg) {
   if (loadingStatus) loadingStatus.textContent = msg;
 }
 
+function detectMobileOrTablet() {
+  const ua = navigator.userAgent || '';
+  const isTouchMac = navigator.maxTouchPoints > 1 && /Macintosh|Mac OS X/i.test(ua);
+  const isMobileUA = /iPad|iPhone|iPod|Android|Mobile/i.test(ua);
+  const isCoarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+  return isTouchMac || isMobileUA || isCoarse;
+}
+
 async function init() {
   setProgress(15, 'Initializing WebGL2 HDR Renderer...');
 
+  const isMobile = detectMobileOrTablet();
+  const isCaptureMode = new URLSearchParams(window.location.search).has('capture');
+
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: false, // MSAA handled inside HDR render target
+    antialias: false, // MSAA handled inside HDR render target on desktop
     powerPreference: 'high-performance',
     stencil: false,
-    preserveDrawingBuffer: true, // Enables crisp canvas screenshot capture
+    // preserveDrawingBuffer=true forces expensive full-frame copy on iPad/iPhone Safari; enable only in capture mode
+    preserveDrawingBuffer: isCaptureMode,
   });
+
   const gl = renderer.getContext();
   const dbgExt = gl.getExtension('WEBGL_debug_renderer_info');
   const glRenderer = dbgExt
@@ -42,7 +59,16 @@ async function init() {
     : String(gl.getParameter(gl.RENDERER) || '');
   const isSoftwareGL = /swiftshader|llvmpipe|software/i.test(glRenderer);
 
-  renderer.setPixelRatio(isSoftwareGL ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  const perfProfile = { isMobile, isSoftwareGL };
+
+  // Cap DPR tightly on iPad/iPhone Retina so Apple mobile GPUs stay locked at smooth 60 FPS
+  const targetDpr = isSoftwareGL
+    ? 1
+    : isMobile
+      ? Math.min(window.devicePixelRatio || 1, 1.15)
+      : Math.min(window.devicePixelRatio || 1, 1.75);
+
+  renderer.setPixelRatio(targetDpr);
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.NoToneMapping; // Handled by custom AgX HDR post-processor
@@ -69,8 +95,8 @@ async function init() {
   await new Promise((r) => setTimeout(r, 10));
   setProgress(50, 'Building twilight atmosphere, Mount Fuji & HDR GI...');
   const skyAndFuji = createSkyAndFuji(scene);
-  const giSystem = createGISystem(renderer, scene);
-  const wetReflections = createWetReflectionSystem(renderer, scene, LAYOUT.groundY);
+  const giSystem = createGISystem(renderer, scene, perfProfile);
+  const wetReflections = createWetReflectionSystem(renderer, scene, LAYOUT.groundY, perfProfile);
 
   await new Promise((r) => setTimeout(r, 10));
   setProgress(68, 'Constructing convenience store architecture & interior...');
@@ -78,15 +104,23 @@ async function init() {
   scene.add(konbini.group);
 
   await new Promise((r) => setTimeout(r, 10));
-  setProgress(82, 'Placing wet asphalt, parked vehicles, poles & neighborhood...');
+  setProgress(82, 'Placing wet asphalt, parked vehicles, live traffic & neighborhood...');
   const vehicles = createVehicles(textures);
   scene.add(vehicles.group);
 
   const streetAndProps = createStreetAndProps(textures, wetReflections);
   scene.add(streetAndProps.group);
 
+  const soundFx = createSoundFx();
+  const traffic = createTrafficSystem(textures, soundFx);
+  scene.add(traffic.group);
+
+  // Bake static shadows once after all static geometry is mounted (huge FPS win on iPad/mobile)
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
+
   setProgress(92, 'Setting up HDR Auto-Exposure & Bodycam optics...');
-  const postProcessor = createPostProcessor(renderer, scene, camera);
+  const postProcessor = createPostProcessor(renderer, scene, camera, perfProfile);
 
   function highlightPreset(idx) {
     presetButtons.forEach((btn, i) => {
@@ -95,6 +129,14 @@ async function init() {
   }
 
   const controller = createBodycamController(camera, canvas, highlightPreset);
+
+  // Unlock Web Audio SFX cleanly on first user interaction (iOS/iPadOS Safari requirement)
+  const unlockAudioOnce = () => {
+    soundFx.unlock();
+  };
+  window.addEventListener('pointerdown', unlockAudioOnce, { once: true, passive: true });
+  window.addEventListener('touchstart', unlockAudioOnce, { once: true, passive: true });
+  window.addEventListener('keydown', unlockAudioOnce, { once: true, passive: true });
 
   presetButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -121,6 +163,31 @@ async function init() {
     postProcessor.resize(w, h);
   });
 
+  let impactAlertTimer = 0;
+  function showImpactAlert(text, duration = 1.8) {
+    impactAlertTimer = Math.max(impactAlertTimer, duration);
+    if (impactAlertTextEl) impactAlertTextEl.textContent = text;
+    if (impactAlertEl) impactAlertEl.classList.add('visible');
+  }
+
+  const trafficCallbacks = {
+    onImpact(info) {
+      controller.triggerImpact(info);
+      if (postProcessor.triggerImpact) {
+        postProcessor.triggerImpact(info.severity ?? 1.0);
+      }
+      const kmh = Math.round((info.speed || 0) * 3.6);
+      showImpactAlert(`IMPACT DETECTED // ${kmh} km/h EMERGENCY BRAKE`, 2.0);
+    },
+    onNearMiss(info) {
+      controller.triggerNearMiss(info);
+      showImpactAlert('PROXIMITY WARNING // WATCH TRAFFIC', 0.9);
+    },
+    onPush(dx, dz) {
+      controller.applyPush(dx, dz);
+    },
+  };
+
   let paused = false;
   const clock = new THREE.Clock();
   let elapsed = 0;
@@ -134,6 +201,8 @@ async function init() {
     elapsed += safeDt;
 
     controller.update(safeDt, elapsed);
+    traffic.update(safeDt, elapsed, controller.getPositionRef(), trafficCallbacks);
+
     skyAndFuji.update(elapsed, camera);
     if (giSystem.update) giSystem.update(elapsed);
     if (konbini.update) konbini.update(elapsed);
@@ -145,6 +214,13 @@ async function init() {
 
     // 2. Main HDR render + GPU Auto Exposure + Bloom + AgX Bodycam Post-Process
     postProcessor.render(safeDt);
+
+    if (impactAlertTimer > 0) {
+      impactAlertTimer -= safeDt;
+      if (impactAlertTimer <= 0 && impactAlertEl) {
+        impactAlertEl.classList.remove('visible');
+      }
+    }
 
     // Update HUD telemetry at ~4Hz
     fpsAccum += safeDt;
@@ -177,12 +253,15 @@ async function init() {
     renderer,
     controller,
     postProcessor,
+    traffic,
+    perfProfile,
     setPreset: (idx, instant = true) => controller.setPreset(idx, instant),
     setPose: (pos, lookAt) => controller.setPose(pos, lookAt, true),
     setHudVisible: (visible) => {
       if (hudEl) hudEl.classList.toggle('hidden', !visible);
     },
     getExposureEV: () => postProcessor.getExposureEV(),
+    getTrafficDebug: () => traffic.getVehiclesDebug(),
     setPaused: (p) => {
       paused = !!p;
       if (!paused) clock.getDelta();

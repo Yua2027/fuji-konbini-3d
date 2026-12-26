@@ -40,6 +40,13 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     joyOriginY: 0,
     pinchStartDist: 0,
     pinchStartFov: 48,
+    // Impact & near-miss physical camera reaction state
+    knockbackVel: new THREE.Vector3(),
+    impactShake: 0,
+    impactRollImpulse: 0,
+    impactPitchImpulse: 0,
+    stumbleDrop: 0,
+    stumbleTimer: 0,
   };
 
   const joystickEl = document.getElementById('touch-joystick');
@@ -142,6 +149,11 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     return a + diff * t;
   }
 
+  const _tmpRight = new THREE.Vector3();
+  const _tmpForward = new THREE.Vector3();
+  const _tmpWish = new THREE.Vector3();
+  const _tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+
   function applyCameraTransform(time) {
     // Organic bodycam chest-mount breathing & stride head-bob
     const bobAmp = state.moveBlend;
@@ -154,19 +166,26 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     const idleSwayYaw = Math.cos(time * 0.67) * 0.0016;
     const idleRoll = Math.sin(time * 0.55) * 0.0022;
 
-    const right = new THREE.Vector3(Math.cos(state.yaw), 0, -Math.sin(state.yaw));
+    // Impact bodycam camera shake & tumble impulse
+    const shake = state.impactShake;
+    const shakePitch = shake > 0.001 ? Math.sin(time * 47.0) * 0.075 * shake : 0;
+    const shakeYaw = shake > 0.001 ? Math.cos(time * 39.0) * 0.065 * shake : 0;
+    const shakeRoll = shake > 0.001 ? Math.sin(time * 53.0 + 1.2) * 0.14 * shake : 0;
+    const shakeX = shake > 0.001 ? Math.cos(time * 43.0) * 0.045 * shake : 0;
+
+    _tmpRight.set(Math.cos(state.yaw), 0, -Math.sin(state.yaw));
 
     camera.position.copy(state.position);
-    camera.position.addScaledVector(right, bobX);
-    camera.position.y += bobY + idleBreathY;
+    camera.position.addScaledVector(_tmpRight, bobX + shakeX);
+    camera.position.y += bobY + idleBreathY - state.stumbleDrop;
 
-    const euler = new THREE.Euler(
-      THREE.MathUtils.clamp(state.pitch + idleSwayPitch, -1.28, 1.28),
-      state.yaw + idleSwayYaw,
-      rollWalk + idleRoll,
+    _tmpEuler.set(
+      THREE.MathUtils.clamp(state.pitch + idleSwayPitch + state.impactPitchImpulse + shakePitch, -1.32, 1.32),
+      state.yaw + idleSwayYaw + shakeYaw,
+      rollWalk + idleRoll + state.impactRollImpulse + shakeRoll,
       'YXZ'
     );
-    camera.quaternion.setFromEuler(euler);
+    camera.quaternion.setFromEuler(_tmpEuler);
   }
 
   // Event listeners (Desktop PC)
@@ -397,6 +416,28 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     state.yaw = shortestAngleLerp(state.yaw, state.targetYaw, lookSmooth);
     state.pitch = THREE.MathUtils.lerp(state.pitch, state.targetPitch, lookSmooth);
 
+    // Decay impact knockback, stumble drop & camera shake smoothly
+    const knockDamp = Math.exp(-safeDt * 4.2);
+    state.knockbackVel.multiplyScalar(knockDamp);
+    if (state.knockbackVel.lengthSq() < 0.0004) state.knockbackVel.set(0, 0, 0);
+
+    state.impactShake = Math.max(0, state.impactShake - safeDt * 1.35);
+    const impulseDecay = Math.exp(-safeDt * 4.8);
+    state.impactRollImpulse *= impulseDecay;
+    state.impactPitchImpulse *= impulseDecay;
+
+    if (state.stumbleTimer > 0) {
+      state.stumbleTimer = Math.max(0, state.stumbleTimer - safeDt);
+      // Drop low quickly on hit, then gradually climb back up to eye level
+      const targetDrop = state.stumbleTimer > 0.65 ? 0.72 : (state.stumbleTimer / 0.65) * 0.72;
+      state.stumbleDrop = THREE.MathUtils.lerp(state.stumbleDrop, targetDrop, 1.0 - Math.exp(-safeDt * 10.0));
+    } else {
+      state.stumbleDrop = THREE.MathUtils.lerp(state.stumbleDrop, 0, 1.0 - Math.exp(-safeDt * 6.0));
+    }
+
+    // Mobility reduced briefly while stumbling after impact
+    const mobilityScale = state.stumbleTimer > 0.45 ? 0.22 : state.stumbleTimer > 0 ? 0.55 : 1.0;
+
     // Keyboard + Touch Joystick locomotion
     const kbForward =
       (state.keys.has('KeyW') || state.keys.has('ArrowUp') ? 1 : 0) -
@@ -411,25 +452,25 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     const joyMag = Math.hypot(state.joyX, state.joyY);
     const isFast =
       state.keys.has('ShiftLeft') || state.keys.has('ShiftRight') || joyMag > 0.88;
-    const maxSpeed = isFast ? 4.2 : 2.15;
+    const maxSpeed = (isFast ? 4.2 : 2.15) * mobilityScale;
 
-    const forward = new THREE.Vector3(-Math.sin(state.yaw), 0, -Math.cos(state.yaw));
-    const right = new THREE.Vector3(Math.cos(state.yaw), 0, -Math.sin(state.yaw));
-    const wishDir = new THREE.Vector3()
-      .addScaledVector(forward, forwardInput)
-      .addScaledVector(right, rightInput);
+    _tmpForward.set(-Math.sin(state.yaw), 0, -Math.cos(state.yaw));
+    _tmpRight.set(Math.cos(state.yaw), 0, -Math.sin(state.yaw));
+    _tmpWish.set(0, 0, 0)
+      .addScaledVector(_tmpForward, forwardInput)
+      .addScaledVector(_tmpRight, rightInput);
 
-    const wishMag = wishDir.length();
+    const wishMag = _tmpWish.length();
     if (wishMag > 1.0) {
-      wishDir.divideScalar(wishMag);
+      _tmpWish.divideScalar(wishMag);
     }
 
     const accel = 1.0 - Math.exp(-safeDt * 10.0);
-    state.velocity.x = THREE.MathUtils.lerp(state.velocity.x, wishDir.x * maxSpeed, accel);
-    state.velocity.z = THREE.MathUtils.lerp(state.velocity.z, wishDir.z * maxSpeed, accel);
+    state.velocity.x = THREE.MathUtils.lerp(state.velocity.x, _tmpWish.x * maxSpeed, accel);
+    state.velocity.z = THREE.MathUtils.lerp(state.velocity.z, _tmpWish.z * maxSpeed, accel);
 
-    state.position.x += state.velocity.x * safeDt;
-    state.position.z += state.velocity.z * safeDt;
+    state.position.x += (state.velocity.x + state.knockbackVel.x) * safeDt;
+    state.position.z += (state.velocity.z + state.knockbackVel.z) * safeDt;
     resolveCollisions(state.position);
 
     const targetGroundY = getGroundHeightAt(state.position.x, state.position.z);
@@ -449,6 +490,34 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     }
 
     applyCameraTransform(elapsedTime);
+  }
+
+  function triggerImpact({ impulseX = 0, impulseZ = 0, severity = 1.0 } = {}) {
+    const sev = THREE.MathUtils.clamp(severity, 0.35, 1.25);
+    state.transition = null;
+    state.knockbackVel.x += impulseX;
+    state.knockbackVel.z += impulseZ;
+    // Clamp max launch speed so player stays within playable road/sidewalk bounds
+    const kbSpeed = Math.hypot(state.knockbackVel.x, state.knockbackVel.z);
+    if (kbSpeed > 9.5) {
+      state.knockbackVel.multiplyScalar(9.5 / kbSpeed);
+    }
+    state.impactShake = Math.min(1.0, Math.max(state.impactShake, 0.72 * sev));
+    const rollSign = impulseX >= 0 ? -1 : 1;
+    state.impactRollImpulse = rollSign * 0.42 * sev;
+    state.impactPitchImpulse = -0.26 * sev;
+    state.stumbleTimer = Math.max(state.stumbleTimer, 0.95 + 0.45 * sev);
+  }
+
+  function triggerNearMiss({ side = 1 } = {}) {
+    state.impactShake = Math.max(state.impactShake, 0.22);
+    state.impactRollImpulse += side * 0.07;
+  }
+
+  function applyPush(dx, dz) {
+    state.position.x += dx;
+    state.position.z += dz;
+    resolveCollisions(state.position);
   }
 
   function dispose() {
@@ -472,12 +541,17 @@ export function createBodycamController(camera, domElement, onPresetChange) {
     update,
     setPreset,
     setPose,
+    triggerImpact,
+    triggerNearMiss,
+    applyPush,
+    getPositionRef: () => state.position,
     dispose,
     getState: () => ({
       position: state.position.toArray(),
       yaw: state.yaw,
       pitch: state.pitch,
       activePreset: state.activePreset,
+      stumbleTimer: state.stumbleTimer,
     }),
   };
 }

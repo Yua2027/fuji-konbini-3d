@@ -99,6 +99,34 @@ body {
   opacity: 0.45;
 }
 
+.impact-alert {
+  position: fixed;
+  left: 50%;
+  top: 18%;
+  transform: translate(-50%, -8px);
+  background: rgba(170, 18, 18, 0.82);
+  border: 1px solid rgba(255, 130, 120, 0.85);
+  color: #fff2f0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  padding: 7px 14px;
+  border-radius: 4px;
+  box-shadow: 0 0 22px rgba(255, 40, 30, 0.55);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  z-index: 30;
+}
+
+.impact-alert.visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
 .hud-bottom {
   display: flex;
   flex-direction: column;

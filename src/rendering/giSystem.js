@@ -13,6 +13,7 @@ import { LAYOUT } from '../config/layout.js';
  *
  * @param {THREE.WebGLRenderer} renderer
  * @param {THREE.Scene} scene
+ * @param {{ isMobile?: boolean }} [perf={}]
  * @returns {{
  *   envMap: THREE.Texture,
  *   lights: object,
@@ -20,10 +21,13 @@ import { LAYOUT } from '../config/layout.js';
  *   dispose: () => void,
  * }}
  */
-export function createGISystem(renderer, scene) {
-  // Enable soft shadows on renderer
+export function createGISystem(renderer, scene, perf = {}) {
+  const isMobile = Boolean(perf && perf.isMobile);
+
+  // Enable soft shadows on renderer (static shadow baking: buildings/sun/poles/parked cars don't move)
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.autoUpdate = false;
 
   // Initialize RectAreaLight LTC lookup tables
   RectAreaLightUniformsLib.init();
@@ -35,6 +39,9 @@ export function createGISystem(renderer, scene) {
   const envMap = envRT.texture;
   scene.environment = envMap;
   scene.environmentIntensity = 0.42;
+
+  // Schedule one-shot static shadow map render after PMREM generation so PMREM doesn't consume it
+  renderer.shadowMap.needsUpdate = true;
 
   const giGroup = new THREE.Group();
   giGroup.name = 'HDR_GlobalIllumination_Rig';
@@ -52,7 +59,8 @@ export function createGISystem(renderer, scene) {
   sunLight.position.copy(LAYOUT.sunDirection).multiplyScalar(55).add(new THREE.Vector3(0, 0, -4));
   sunLight.target.position.set(1.5, 0.0, -5.0);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(2048, 2048);
+  const shadowMapSize = isMobile ? 1024 : 2048;
+  sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
   sunLight.shadow.camera.left = -28;
   sunLight.shadow.camera.right = 28;
   sunLight.shadow.camera.top = 22;
@@ -69,36 +77,60 @@ export function createGISystem(renderer, scene) {
   // ---------------------------------------------------------------------------
   const k = LAYOUT.konbini;
   const facadeZ = k.frontZ + 0.25; // Just outside storefront glass, facing +Z
-
-  // Two subtle horizontally-aimed storefront window spill panels (lights walkway, cars & curb
-  // without blasting a white specular sheet across the parking lot asphalt)
-  const windowSpillLeft = new THREE.RectAreaLight(0xfff6ea, 0.85, 7.5, 2.4);
-  windowSpillLeft.name = 'KonbiniWindowSpill_Left';
-  windowSpillLeft.position.set(k.centerX - 4.2, 1.68, facadeZ);
-  windowSpillLeft.lookAt(k.centerX - 4.2, 1.58, facadeZ + 12.0);
-  giGroup.add(windowSpillLeft);
-
-  const windowSpillRight = new THREE.RectAreaLight(0xfff6ea, 0.85, 7.5, 2.4);
-  windowSpillRight.name = 'KonbiniWindowSpill_Right';
-  windowSpillRight.position.set(k.centerX + 4.2, 1.68, facadeZ);
-  windowSpillRight.lookAt(k.centerX + 4.2, 1.58, facadeZ + 12.0);
-  giGroup.add(windowSpillRight);
-
-  // Two cobalt-blue fascia sign strips illuminating canopy soffit, sidewalk & car roofs
   const fasciaY = (k.fasciaBottomY + k.fasciaTopY) * 0.5;
   const fasciaZ = k.canopyFrontZ + 0.14;
 
-  const fasciaBlueLeft = new THREE.RectAreaLight(0x1674ff, 1.25, 8.8, 0.8);
-  fasciaBlueLeft.name = 'KonbiniFasciaBlue_Left';
-  fasciaBlueLeft.position.set(k.centerX - 4.5, fasciaY, fasciaZ);
-  fasciaBlueLeft.lookAt(k.centerX - 4.5, fasciaY - 1.3, fasciaZ + 10.0);
-  giGroup.add(fasciaBlueLeft);
+  let windowSpillLeft;
+  let windowSpillRight;
+  let fasciaBlueLeft;
+  let fasciaBlueRight;
 
-  const fasciaBlueRight = new THREE.RectAreaLight(0x1674ff, 1.25, 8.8, 0.8);
-  fasciaBlueRight.name = 'KonbiniFasciaBlue_Right';
-  fasciaBlueRight.position.set(k.centerX + 4.5, fasciaY, fasciaZ);
-  fasciaBlueRight.lookAt(k.centerX + 4.5, fasciaY - 1.3, fasciaZ + 10.0);
-  giGroup.add(fasciaBlueRight);
+  if (isMobile) {
+    // Merged single wide storefront panel + single wide cobalt-blue fascia strip
+    // (cuts LTC shader lookups per fragment in half on mobile/iPad with identical GI area)
+    const windowSpill = new THREE.RectAreaLight(0xfff6ea, 0.90, 15.0, 2.4);
+    windowSpill.name = 'KonbiniWindowSpill_Merged';
+    windowSpill.position.set(k.centerX, 1.68, facadeZ);
+    windowSpill.lookAt(k.centerX, 1.58, facadeZ + 12.0);
+    giGroup.add(windowSpill);
+    windowSpillLeft = windowSpill;
+    windowSpillRight = windowSpill;
+
+    const fasciaBlue = new THREE.RectAreaLight(0x1674ff, 1.30, 17.6, 0.8);
+    fasciaBlue.name = 'KonbiniFasciaBlue_Merged';
+    fasciaBlue.position.set(k.centerX, fasciaY, fasciaZ);
+    fasciaBlue.lookAt(k.centerX, fasciaY - 1.3, fasciaZ + 10.0);
+    giGroup.add(fasciaBlue);
+    fasciaBlueLeft = fasciaBlue;
+    fasciaBlueRight = fasciaBlue;
+  } else {
+    // Two subtle horizontally-aimed storefront window spill panels (lights walkway, cars & curb
+    // without blasting a white specular sheet across the parking lot asphalt)
+    windowSpillLeft = new THREE.RectAreaLight(0xfff6ea, 0.85, 7.5, 2.4);
+    windowSpillLeft.name = 'KonbiniWindowSpill_Left';
+    windowSpillLeft.position.set(k.centerX - 4.2, 1.68, facadeZ);
+    windowSpillLeft.lookAt(k.centerX - 4.2, 1.58, facadeZ + 12.0);
+    giGroup.add(windowSpillLeft);
+
+    windowSpillRight = new THREE.RectAreaLight(0xfff6ea, 0.85, 7.5, 2.4);
+    windowSpillRight.name = 'KonbiniWindowSpill_Right';
+    windowSpillRight.position.set(k.centerX + 4.2, 1.68, facadeZ);
+    windowSpillRight.lookAt(k.centerX + 4.2, 1.58, facadeZ + 12.0);
+    giGroup.add(windowSpillRight);
+
+    // Two cobalt-blue fascia sign strips illuminating canopy soffit, sidewalk & car roofs
+    fasciaBlueLeft = new THREE.RectAreaLight(0x1674ff, 1.25, 8.8, 0.8);
+    fasciaBlueLeft.name = 'KonbiniFasciaBlue_Left';
+    fasciaBlueLeft.position.set(k.centerX - 4.5, fasciaY, fasciaZ);
+    fasciaBlueLeft.lookAt(k.centerX - 4.5, fasciaY - 1.3, fasciaZ + 10.0);
+    giGroup.add(fasciaBlueLeft);
+
+    fasciaBlueRight = new THREE.RectAreaLight(0x1674ff, 1.25, 8.8, 0.8);
+    fasciaBlueRight.name = 'KonbiniFasciaBlue_Right';
+    fasciaBlueRight.position.set(k.centerX + 4.5, fasciaY, fasciaZ);
+    fasciaBlueRight.lookAt(k.centerX + 4.5, fasciaY - 1.3, fasciaZ + 10.0);
+    giGroup.add(fasciaBlueRight);
+  }
 
   // ---------------------------------------------------------------------------
   // 4. Interior GI Fill & Bounce (Even crisp konbini interior lighting)

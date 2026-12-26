@@ -12,8 +12,11 @@ import { LAYOUT } from '../config/layout.js';
  * @param {THREE.WebGLRenderer} renderer
  * @param {THREE.Scene} scene
  * @param {THREE.Camera} camera
+ * @param {{ isMobile?: boolean }} [perf={}]
  */
-export function createPostProcessor(renderer, scene, camera) {
+export function createPostProcessor(renderer, scene, camera, perf = {}) {
+  const isMobile = Boolean(perf && perf.isMobile);
+
   const drawSize = new THREE.Vector2();
   renderer.getDrawingBufferSize(drawSize);
   let width = Math.max(2, drawSize.x || window.innerWidth);
@@ -22,6 +25,12 @@ export function createPostProcessor(renderer, scene, camera) {
   let effectsEnabled = true;
   let elapsedTime = 0;
   let isFirstFrame = true;
+  let frameIndex = 0;
+  let adaptAccumDt = 0;
+
+  // Bodycam vehicle impact visual FX state (0..1, decays smoothly over ~1.1s)
+  let impactIntensity = 0.0;
+  const _shakeOffset = new THREE.Vector2(0, 0);
 
   // Smooth tracked EV estimate for HUD display (mirrors GPU metering with zero GPU readback stall)
   let smoothedEV = 0.0;
@@ -29,7 +38,7 @@ export function createPostProcessor(renderer, scene, camera) {
   const _toStore = new THREE.Vector3();
   const _storeCenter = new THREE.Vector3(LAYOUT.konbini.centerX, 2.2, LAYOUT.konbini.frontZ);
 
-  // Determine supported MSAA sample count (disable MSAA on software WebGL like SwiftShader/llvmpipe)
+  // Determine supported MSAA sample count (disable MSAA on mobile tile GPUs and software WebGL)
   let isSoftwareWebGL = false;
   try {
     const gl = renderer.getContext();
@@ -44,7 +53,7 @@ export function createPostProcessor(renderer, scene, camera) {
     isSoftwareWebGL = false;
   }
 
-  const maxSamples = (!isSoftwareWebGL && renderer.capabilities.isWebGL2)
+  const maxSamples = (!isMobile && !isSoftwareWebGL && renderer.capabilities.isWebGL2)
     ? Math.min(4, renderer.capabilities.maxSamples || 0)
     : 0;
 
@@ -82,7 +91,7 @@ export function createPostProcessor(renderer, scene, camera) {
   let adaptWriteIdx = 1;
 
   // ---------------------------------------------------------------------------
-  // Multi-Level HDR Bloom Pyramid (4 levels: 1/2, 1/4, 1/8, 1/16)
+  // Multi-Level HDR Bloom Pyramid (2 levels on mobile: 1/2, 1/4; 4 levels on desktop: 1/2..1/16)
   // ---------------------------------------------------------------------------
   const bloomOpts = {
     type: THREE.HalfFloatType,
@@ -95,14 +104,15 @@ export function createPostProcessor(renderer, scene, camera) {
     stencilBuffer: false,
   };
 
+  const bloomLevels = isMobile ? 2 : 4;
   const bloomDown = [];
   const bloomUp = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < bloomLevels; i++) {
     const scale = Math.pow(2, i + 1);
     const bw = Math.max(2, Math.floor(width / scale));
     const bh = Math.max(2, Math.floor(height / scale));
     bloomDown.push(new THREE.WebGLRenderTarget(bw, bh, bloomOpts));
-    if (i < 3) {
+    if (i < bloomLevels - 1) {
       bloomUp.push(new THREE.WebGLRenderTarget(bw, bh, bloomOpts));
     }
   }
@@ -381,6 +391,8 @@ export function createPostProcessor(renderer, scene, camera) {
       uTime: { value: 0.0 },
       uResolution: { value: new THREE.Vector2(width, height) },
       uEffectsEnabled: { value: 1.0 },
+      uImpact: { value: 0.0 },
+      uShakeOffset: { value: new THREE.Vector2(0, 0) },
     },
     vertexShader: FULLSCREEN_VERT,
     fragmentShader: /* glsl */ `
@@ -395,6 +407,8 @@ export function createPostProcessor(renderer, scene, camera) {
       uniform float uTime;
       uniform vec2 uResolution;
       uniform float uEffectsEnabled;
+      uniform float uImpact;
+      uniform vec2 uShakeOffset;
 
       varying vec2 vUv;
 
@@ -475,13 +489,25 @@ export function createPostProcessor(renderer, scene, camera) {
 
       void main() {
         vec2 uv = (uEffectsEnabled > 0.5) ? barrelDistort(vUv) : vUv;
+        if (uImpact > 0.001) {
+          // Brief high-frequency horizontal micro-glitch + bodycam sensor jolt UV offset
+          float scanRow = floor(vUv.y * 90.0);
+          float rowNoise = fract(sin(scanRow * 127.1 + floor(uTime * 60.0) * 311.7) * 43758.5453);
+          float glitchMask = step(0.84 - uImpact * 0.30, rowNoise);
+          float hGlitch = (rowNoise - 0.5) * 2.0 * glitchMask * uImpact * uImpact * 0.022;
+          uv = clamp(uv + uShakeOffset + vec2(hGlitch, 0.0), 0.0005, 0.9995);
+        }
         vec2 centered = uv - 0.5;
         float r2 = dot(centered, centered);
 
         // Read HDR scene with subtle radial corner chromatic aberration
         vec3 sceneCol;
-        if (uEffectsEnabled > 0.5) {
-          vec2 caOffset = centered * (uChromaticAberration * (0.4 + 2.8 * r2));
+        if (uEffectsEnabled > 0.5 || uImpact > 0.001) {
+          float caStrength = uChromaticAberration;
+          if (uImpact > 0.001) {
+            caStrength = ((uEffectsEnabled > 0.5) ? uChromaticAberration : 0.0) + uImpact * 0.016;
+          }
+          vec2 caOffset = centered * (caStrength * (0.4 + 2.8 * r2));
           float r = texture2D(tScene, clamp(uv + caOffset, 0.0005, 0.9995)).r;
           float g = texture2D(tScene, uv).g;
           float b = texture2D(tScene, clamp(uv - caOffset, 0.0005, 0.9995)).b;
@@ -500,6 +526,10 @@ export function createPostProcessor(renderer, scene, camera) {
         // GPU Auto-Exposure multiplication
         float adaptedLum = clamp(texture2D(tAdapt, vec2(0.5)).r, 0.08, 3.5);
         float exposure = uKeyValue / adaptedLum;
+        if (uImpact > 0.001) {
+          // Slight momentary exposure jolt on bodycam impact
+          exposure *= (1.0 + uImpact * uImpact * 0.35);
+        }
         hdr *= exposure;
 
         // AgX Filmic Tone Mapping -> Linear Display
@@ -525,6 +555,15 @@ export function createPostProcessor(renderer, scene, camera) {
           srgbCol = clamp(srgbCol + grain * 0.020 * shadowWeight, 0.0, 1.0);
         }
 
+        if (uImpact > 0.001) {
+          // Dramatic crimson/dark shock vignette around screen edges + momentary contrast jolt
+          float shockDist = length((vUv - 0.5) * vec2(1.12, 1.0));
+          float edgeFactor = smoothstep(0.24, 0.78, shockDist);
+          srgbCol = clamp((srgbCol - 0.5) * (1.0 + uImpact * 0.22) + 0.5, 0.0, 1.0);
+          srgbCol *= (1.0 - edgeFactor * uImpact * 0.32);
+          srgbCol = mix(srgbCol, vec3(0.55, 0.04, 0.03), edgeFactor * uImpact * 0.65);
+        }
+
         gl_FragColor = vec4(srgbCol, 1.0);
       }
     `,
@@ -536,6 +575,7 @@ export function createPostProcessor(renderer, scene, camera) {
   function render(dt = 0.016) {
     const safeDt = Math.max(0.001, Math.min(0.1, dt || 0.016));
     elapsedTime += safeDt;
+    adaptAccumDt += safeDt;
 
     // Update lightweight analytic EV readout synchronized with camera direction & adaptation speed
     updateAnalyticEV(safeDt);
@@ -543,35 +583,40 @@ export function createPostProcessor(renderer, scene, camera) {
     const prevToneMapping = renderer.toneMapping;
     const prevTarget = renderer.getRenderTarget();
 
-    // 1. Render full HDR linear scene into MSAA HalfFloat render target
+    // 1. Render full HDR linear scene into HalfFloat render target (4x MSAA desktop, 0x mobile)
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.setRenderTarget(sceneTarget);
     renderer.clear(true, true, true);
     renderer.render(scene, camera);
 
-    // 2. GPU Auto-Exposure Pass 1: 32x32 center-weighted log-luminance map
-    lumMat.uniforms.tScene.value = sceneTarget.texture;
-    lumMat.uniforms.uTexelSize.value.set(1 / width, 1 / height);
-    quadMesh.material = lumMat;
-    renderer.setRenderTarget(lumTarget);
-    renderer.render(quadScene, quadCamera);
+    // 2 & 3. GPU Auto-Exposure (every frame on desktop; every 2nd frame on mobile, always on frame 0/1)
+    const shouldUpdateExposure = !isMobile || frameIndex < 2 || (frameIndex % 2 === 0);
+    if (shouldUpdateExposure) {
+      // Pass 1: 32x32 center-weighted log-luminance map
+      lumMat.uniforms.tScene.value = sceneTarget.texture;
+      lumMat.uniforms.uTexelSize.value.set(1 / width, 1 / height);
+      quadMesh.material = lumMat;
+      renderer.setRenderTarget(lumTarget);
+      renderer.render(quadScene, quadCamera);
 
-    // 3. GPU Auto-Exposure Pass 2: 1x1 ping-pong temporal adaptation
-    adaptMat.uniforms.tLumMap.value = lumTarget.texture;
-    adaptMat.uniforms.tPrevAdapt.value = adaptTargets[adaptReadIdx].texture;
-    adaptMat.uniforms.uDt.value = safeDt;
-    adaptMat.uniforms.uFirstFrame.value = isFirstFrame ? 1.0 : 0.0;
-    quadMesh.material = adaptMat;
-    renderer.setRenderTarget(adaptTargets[adaptWriteIdx]);
-    renderer.render(quadScene, quadCamera);
+      // Pass 2: 1x1 ping-pong temporal adaptation
+      adaptMat.uniforms.tLumMap.value = lumTarget.texture;
+      adaptMat.uniforms.tPrevAdapt.value = adaptTargets[adaptReadIdx].texture;
+      adaptMat.uniforms.uDt.value = adaptAccumDt;
+      adaptMat.uniforms.uFirstFrame.value = isFirstFrame ? 1.0 : 0.0;
+      quadMesh.material = adaptMat;
+      renderer.setRenderTarget(adaptTargets[adaptWriteIdx]);
+      renderer.render(quadScene, quadCamera);
 
-    // Swap ping-pong buffers
-    const tmp = adaptReadIdx;
-    adaptReadIdx = adaptWriteIdx;
-    adaptWriteIdx = tmp;
-    isFirstFrame = false;
+      // Swap ping-pong buffers
+      const tmp = adaptReadIdx;
+      adaptReadIdx = adaptWriteIdx;
+      adaptWriteIdx = tmp;
+      isFirstFrame = false;
+      adaptAccumDt = 0;
+    }
 
-    // 4. Multi-Level HDR Bloom (Bright Pass -> 3 Downsample -> 3 Upsample)
+    // 4. Multi-Level HDR Bloom (2 levels on mobile: 1/2 & 1/4; 4 levels on desktop: 1/2..1/16)
     if (effectsEnabled) {
       // Bright extract -> bloomDown[0] (1/2 res)
       brightPassMat.uniforms.tScene.value = sceneTarget.texture;
@@ -580,9 +625,9 @@ export function createPostProcessor(renderer, scene, camera) {
       renderer.setRenderTarget(bloomDown[0]);
       renderer.render(quadScene, quadCamera);
 
-      // Progressive Kawase Downsample: 0->1, 1->2, 2->3
+      // Progressive Kawase Downsample
       quadMesh.material = kawaseDownMat;
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < bloomLevels - 1; i++) {
         const src = bloomDown[i];
         const dst = bloomDown[i + 1];
         kawaseDownMat.uniforms.tInput.value = src.texture;
@@ -591,11 +636,11 @@ export function createPostProcessor(renderer, scene, camera) {
         renderer.render(quadScene, quadCamera);
       }
 
-      // Progressive 9-Tap Tent Upsample Additive Combine: 3->2, 2->1, 1->0
+      // Progressive 9-Tap Tent Upsample Additive Combine
       quadMesh.material = kawaseUpMat;
-      const upWeights = [0.68, 0.74, 0.80]; // Slightly stronger broad halation glow on coarser mips
-      for (let i = 2; i >= 0; i--) {
-        const lowSrc = i === 2 ? bloomDown[3] : bloomUp[i + 1];
+      const upWeights = isMobile ? [0.85] : [0.68, 0.74, 0.80]; // Slightly stronger broad halation glow on coarser mips
+      for (let i = bloomLevels - 2; i >= 0; i--) {
+        const lowSrc = i === bloomLevels - 2 ? bloomDown[bloomLevels - 1] : bloomUp[i + 1];
         const highSrc = bloomDown[i];
         const dst = bloomUp[i];
         kawaseUpMat.uniforms.tLowRes.value = lowSrc.texture;
@@ -607,6 +652,17 @@ export function createPostProcessor(renderer, scene, camera) {
       }
     }
 
+    // Compute transient bodycam sensor jolt offset when impact FX is active
+    if (impactIntensity > 0.0) {
+      const jolt = impactIntensity * impactIntensity;
+      _shakeOffset.set(
+        (Math.sin(elapsedTime * 57.0) + Math.cos(elapsedTime * 93.0) * 0.5) * 0.012 * jolt,
+        (Math.cos(elapsedTime * 64.0) + Math.sin(elapsedTime * 81.0) * 0.5) * 0.009 * jolt
+      );
+    } else {
+      _shakeOffset.set(0, 0);
+    }
+
     // 5. Final AgX Filmic + Gritty Bodycam Composite Pass to screen
     compositeMat.uniforms.tScene.value = sceneTarget.texture;
     compositeMat.uniforms.tBloom.value = bloomUp[0].texture;
@@ -614,10 +670,19 @@ export function createPostProcessor(renderer, scene, camera) {
     compositeMat.uniforms.uTime.value = elapsedTime;
     compositeMat.uniforms.uResolution.value.set(width, height);
     compositeMat.uniforms.uEffectsEnabled.value = effectsEnabled ? 1.0 : 0.0;
+    compositeMat.uniforms.uImpact.value = impactIntensity;
+    compositeMat.uniforms.uShakeOffset.value.copy(_shakeOffset);
 
     quadMesh.material = compositeMat;
     renderer.setRenderTarget(null);
     renderer.render(quadScene, quadCamera);
+
+    // Smoothly decay impact intensity to 0 over ~1.1 seconds
+    if (impactIntensity > 0.0) {
+      impactIntensity = Math.max(0.0, impactIntensity * Math.exp(-safeDt * 2.6) - safeDt * 0.08);
+    }
+
+    frameIndex++;
 
     // Restore renderer toneMapping state
     renderer.toneMapping = prevToneMapping;
@@ -648,11 +713,12 @@ export function createPostProcessor(renderer, scene, camera) {
       0.08,
       2.0
     );
-    const targetExposure = 0.175 / estLum;
+    const targetExposure = 0.175 / Math.max(0.05, estLum);
     const targetEV = Math.log2(Math.max(0.1, targetExposure));
+    if (!Number.isFinite(targetEV)) return;
 
     const alpha = 1.0 - Math.exp(-dt * 2.4);
-    if (isFirstFrame) {
+    if (isFirstFrame || !Number.isFinite(smoothedEV)) {
       smoothedEV = targetEV;
     } else {
       smoothedEV += (targetEV - smoothedEV) * alpha;
@@ -665,12 +731,12 @@ export function createPostProcessor(renderer, scene, camera) {
     height = Math.max(2, Math.round(h * dpr));
 
     sceneTarget.setSize(width, height);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < bloomLevels; i++) {
       const scale = Math.pow(2, i + 1);
       const bw = Math.max(2, Math.floor(width / scale));
       const bh = Math.max(2, Math.floor(height / scale));
       bloomDown[i].setSize(bw, bh);
-      if (i < 3) {
+      if (i < bloomLevels - 1) {
         bloomUp[i].setSize(bw, bh);
       }
     }
@@ -682,6 +748,11 @@ export function createPostProcessor(renderer, scene, camera) {
 
   function setEffectsEnabled(enabled) {
     effectsEnabled = Boolean(enabled);
+  }
+
+  function triggerImpact(severity = 1.0) {
+    const clamped = Number.isFinite(severity) ? Math.max(0.0, severity) : 1.0;
+    impactIntensity = Math.min(1.0, Math.max(impactIntensity, clamped));
   }
 
   function dispose() {
@@ -705,6 +776,7 @@ export function createPostProcessor(renderer, scene, camera) {
     resize,
     getExposureEV,
     setEffectsEnabled,
+    triggerImpact,
     dispose,
   };
 }

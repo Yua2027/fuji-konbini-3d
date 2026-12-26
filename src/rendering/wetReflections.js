@@ -20,11 +20,20 @@ const BIAS_MATRIX = new THREE.Matrix4().set(
  * @param {THREE.WebGLRenderer} renderer
  * @param {THREE.Scene} scene
  * @param {number} [groundY=0.0]
+ * @param {{ isMobile?: boolean }} [perf={}]
  */
-export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
+export function createWetReflectionSystem(renderer, scene, groundY = 0.0, perf = {}) {
+  const isMobile = Boolean(perf && perf.isMobile);
+  let frameIndex = 0;
+  let forceNextUpdate = false;
+
   const drawSize = new THREE.Vector2();
   renderer.getDrawingBufferSize(drawSize);
-  const initialDims = computeTargetDims(drawSize.x || window.innerWidth, drawSize.y || window.innerHeight);
+  const initialDims = computeTargetDims(
+    drawSize.x || window.innerWidth,
+    drawSize.y || window.innerHeight,
+    isMobile
+  );
 
   const rtOpts = {
     type: THREE.HalfFloatType,
@@ -277,42 +286,55 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
             float v = 0.0;
             float a = 0.5;
             mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 3; i++) {
               v += a * wetNoise2D(p);
               p = rot * p * 2.07 + vec2(13.7, 29.3);
               a *= 0.5;
             }
-            return v;
+            return v * 1.0714286;
           }
 
-          // Subtle concentric rain-drip ripples scattered sparsely across puddles
-          vec2 computePuddleRipple(vec2 worldXZ, float t) {
-            vec2 grad = vec2(0.0);
-            vec2 cell = floor(worldXZ * 0.85);
-            vec2 local = fract(worldXZ * 0.85);
+          float wetFbm2(vec2 p) {
+            mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+            float v = 0.5 * wetNoise2D(p);
+            p = rot * p * 2.07 + vec2(13.7, 29.3);
+            v += 0.25 * wetNoise2D(p);
+            return v * 1.25;
+          }
 
-            for (int dy = -1; dy <= 1; dy++) {
-              for (int dx = -1; dx <= 1; dx++) {
-                vec2 c = cell + vec2(float(dx), float(dy));
-                float rnd = wetHash21(c);
-                // Sparse gentle drips (post-rain residual droplets)
-                if (rnd > 0.55) {
-                  float period = 2.2 + fract(rnd * 13.7) * 2.6;
-                  float phase = fract(t / period + fract(rnd * 7.3));
-                  vec2 center = vec2(float(dx), float(dy)) + vec2(fract(rnd * 31.1), fract(rnd * 57.9)) * 0.7 + 0.15;
-                  vec2 delta = local - center;
-                  float dist = length(delta);
-                  float radius = phase * 0.55;
-                  float ring = dist - radius;
-                  float env = exp(-ring * ring * 95.0) * (1.0 - phase) * smoothstep(0.0, 0.08, phase);
-                  float wave = sin(ring * 42.0) * env;
-                  grad += (delta / max(dist, 0.001)) * wave;
-                }
-              }
-            }
-            // Plus gentle breeze micro-undulation across standing water
-            float breeze = sin(worldXZ.x * 2.3 + t * 1.1) * cos(worldXZ.y * 2.7 - t * 0.85) * 0.18;
-            return grad + vec2(breeze, -breeze * 0.7);
+          // Fast loop-free analytical 3-wave concentric + breeze puddle ripples
+          vec2 computePuddleRipple(vec2 worldXZ, float t) {
+            // Wave 1: Expanding concentric raindrop ring layer A (seam-free inside cell)
+            vec2 g1 = worldXZ * 0.75;
+            vec2 f1 = fract(g1) - 0.5;
+            float r1 = wetHash21(floor(g1));
+            vec2 c1 = (vec2(fract(r1 * 17.3), fract(r1 * 43.7)) - 0.5) * 0.24;
+            vec2 d1v = f1 - c1;
+            float d1 = length(d1v);
+            float ph1 = fract(t * (0.32 + fract(r1 * 11.1) * 0.22) + fract(r1 * 7.3));
+            float ring1 = d1 - ph1 * 0.30;
+            float env1 = exp(-ring1 * ring1 * 90.0) * (1.0 - ph1) * smoothstep(0.0, 0.08, ph1)
+                       * smoothstep(0.37, 0.24, d1) * step(0.42, r1);
+            vec2 grad = (d1v / max(d1, 0.001)) * (sin(ring1 * 40.0) * env1 * 0.85);
+
+            // Wave 2: Staggered concentric raindrop ring layer B
+            vec2 g2 = worldXZ * 0.56 + vec2(4.37, 2.91);
+            vec2 f2 = fract(g2) - 0.5;
+            float r2 = wetHash21(floor(g2) + 19.3);
+            vec2 c2 = (vec2(fract(r2 * 29.1), fract(r2 * 53.3)) - 0.5) * 0.24;
+            vec2 d2v = f2 - c2;
+            float d2 = length(d2v);
+            float ph2 = fract(t * (0.26 + fract(r2 * 13.7) * 0.20) + fract(r2 * 5.9));
+            float ring2 = d2 - ph2 * 0.30;
+            float env2 = exp(-ring2 * ring2 * 80.0) * (1.0 - ph2) * smoothstep(0.0, 0.08, ph2)
+                       * smoothstep(0.37, 0.24, d2) * step(0.48, r2);
+            grad += (d2v / max(d2, 0.001)) * (sin(ring2 * 34.0) * env2 * 0.72);
+
+            // Wave 3: Gentle breeze micro-undulation across standing water
+            float wA = sin(worldXZ.x * 2.3 + t * 1.1) * cos(worldXZ.y * 2.7 - t * 0.85);
+            float wB = cos(worldXZ.x * 3.1 - worldXZ.y * 2.2 + t * 1.45);
+            grad += vec2(wA * 0.18 + wB * 0.08, -wA * 0.13 + wB * 0.07);
+            return grad;
           }
           `
         )
@@ -324,7 +346,7 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
           // Seamless world-space puddle + dampness field (zero tiling seams across road & lot)
           vec2 wetWorldXZ = vWetWorldPos.xz;
           float fbmMacro = wetFbm(wetWorldXZ * 0.11 + vec2(3.1, -1.7));
-          float fbmMid   = wetFbm(wetWorldXZ * 0.29 + vec2(-5.4, 8.2));
+          float fbmMid   = wetFbm2(wetWorldXZ * 0.29 + vec2(-5.4, 8.2));
           float fbmMicro = wetNoise2D(wetWorldXZ * 1.45);
 
           float mapSample = 0.5;
@@ -457,6 +479,13 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
     // Skip reflection rendering if camera dips below the ground plane
     if (_camPos.y <= groundY + 0.01) return;
 
+    // On mobile, render planar reflection + blur pass every 2nd frame
+    // (always rendering on initial frames 0/1 or when forceNextUpdate is set after resize())
+    const shouldRender = !isMobile || frameIndex < 2 || forceNextUpdate || (frameIndex % 2 === 0);
+    frameIndex++;
+    if (!shouldRender) return;
+    forceNextUpdate = false;
+
     // Extract main camera world forward (-Z) and up (+Y)
     _camForward.set(0, 0, -1).applyQuaternion(_camQuat).normalize();
     _camUp.set(0, 1, 0).applyQuaternion(_camQuat).normalize();
@@ -488,18 +517,22 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
       .multiply(reflectCamera.projectionMatrix)
       .multiply(reflectCamera.matrixWorldInverse);
 
-    // Temporarily hide reflective ground meshes during reflection capture
+    // Temporarily hide reflective ground meshes and skipReflection objects during reflection capture
     _hiddenObjects.length = 0;
     scene.traverse((obj) => {
-      if (obj.visible && obj.userData && obj.userData.isReflectiveGround === true) {
+      if (
+        obj.visible &&
+        obj.userData &&
+        (obj.userData.isReflectiveGround === true || obj.userData.skipReflection === true)
+      ) {
         obj.visible = false;
         _hiddenObjects.push(obj);
       }
     });
 
-    // Save renderer state
+    // Save renderer state (avoid toggling renderer.clippingPlanes per-frame, which doubles shader programs
+    // and hurts mobile Safari performance; all reflected scene geometry sits cleanly at y >= groundY)
     const prevTarget = renderer.getRenderTarget();
-    const prevClippingPlanes = renderer.clippingPlanes;
     const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
     const prevXrEnabled = renderer.xr.enabled;
     const prevToneMapping = renderer.toneMapping;
@@ -507,15 +540,13 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
     renderer.shadowMap.autoUpdate = false;
     renderer.xr.enabled = false;
     renderer.toneMapping = THREE.NoToneMapping;
-    renderer.clippingPlanes = [clipPlane];
 
     // 1. Render sharp HDR planar reflection
     renderer.setRenderTarget(reflectionTarget);
     renderer.clear(true, true, false);
     renderer.render(scene, reflectCamera);
 
-    // Restore scene visibility and clipping immediately after main reflection pass
-    renderer.clippingPlanes = prevClippingPlanes;
+    // Restore scene visibility immediately after main reflection pass
     for (let i = 0; i < _hiddenObjects.length; i++) {
       _hiddenObjects[i].visible = true;
     }
@@ -543,10 +574,11 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
   }
 
   function resize(w, h) {
-    const dims = computeTargetDims(w, h);
+    const dims = computeTargetDims(w, h, isMobile);
     reflectionTarget.setSize(dims.rw, dims.rh);
     blurTempTarget.setSize(dims.bw, dims.bh);
     blurredTarget.setSize(dims.bw, dims.bh);
+    forceNextUpdate = true;
   }
 
   function dispose() {
@@ -568,18 +600,22 @@ export function createWetReflectionSystem(renderer, scene, groundY = 0.0) {
   };
 }
 
-function computeTargetDims(w, h) {
+function computeTargetDims(w, h, isMobile = false) {
   const aspect = Math.max(0.25, w / Math.max(1, h));
-  let rw = Math.round(w * 0.4);
-  let rh = Math.round(h * 0.4);
+  const scale = isMobile ? 0.30 : 0.4;
+  const maxW = isMobile ? 420 : 640;
+  const maxH = isMobile ? 236 : 360;
 
-  // Cap at 640x360 while preserving aspect ratio for crisp speed & soft streaks
-  if (rw > 640) {
-    rw = 640;
+  let rw = Math.round(w * scale);
+  let rh = Math.round(h * scale);
+
+  // Cap resolution while preserving aspect ratio for crisp speed & soft streaks
+  if (rw > maxW) {
+    rw = maxW;
     rh = Math.round(rw / aspect);
   }
-  if (rh > 360) {
-    rh = 360;
+  if (rh > maxH) {
+    rh = maxH;
     rw = Math.round(rh * aspect);
   }
 
